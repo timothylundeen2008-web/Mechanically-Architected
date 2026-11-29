@@ -100,10 +100,38 @@ def _try(fn, label: str, errors: list):
 
 
 # ── Daily ────────────────────────────────────────────────────────────────────
-def run_daily(fred_key: str = "", force: bool = False) -> dict:
+def log_date():
+    """The ET date a daily row is filed under. A late scheduled run that fired after midnight (the gate
+    passes the session it belongs to in LOG_SESSION_DATE, 2026-11-25) captures the PREVIOUS session's
+    close, so it must carry that session's date, not the next calendar day's."""
+    from datetime import date as _date
+    v = (os.environ.get("LOG_SESSION_DATE") or "").strip()
+    try:
+        d = _date.fromisoformat(v)
+        if d <= mt.et_date() and (mt.et_date() - d).days <= 4:
+            return d
+    except ValueError:
+        pass
+    return mt.et_date()
+
+
+def _minutes_since_session_close(et_day, status: dict):
+    """Minutes since the close of the session the row is filed under (a late run's row belongs to the
+    previous session; measuring against today's close would read like a pre-close capture)."""
+    from datetime import datetime as _dtm
+    if et_day == mt.et_date():
+        return status["minutes_since_close"]
+    try:
+        close_dt = _dtm.combine(et_day, mt.close_time(et_day), tzinfo=mt.ET)
+        return round((mt.now_et() - close_dt).total_seconds() / 60.0, 1)
+    except Exception:
+        return status.get("minutes_since_close")
+
+
+def run_daily(fred_key: str = "", force: bool = False, write: bool = True) -> dict:
     """Execute Checklist v4 Part 1 and return the captured row."""
     status = mt.market_status()
-    et_day = mt.et_date()
+    et_day = log_date()
     errors: list[str] = []
 
     if not force and not mt.is_trading_day(et_day):
@@ -115,7 +143,7 @@ def run_daily(fred_key: str = "", force: bool = False) -> dict:
         "et_date": et_day.isoformat(),
         "run_utc": mt.now_utc().isoformat(timespec="seconds"),
         "run_et": mt.fmt_et(),
-        "minutes_since_close": status["minutes_since_close"],
+        "minutes_since_close": _minutes_since_session_close(et_day, status),
     }
 
     # Step 0 — coverage gate. Runs FIRST: every flow reading depends on it.
@@ -196,6 +224,7 @@ def run_daily(fred_key: str = "", force: bool = False) -> dict:
     def _vix():
         import yfinance as yf
         h = yf.Ticker("^VIX").history(period="5d")
+        h = mt.clip_future_bars(h)        # 2026-11-29: no bar for a session that has not opened
         return {"vix": round(float(h["Close"].iloc[-1]), 2)} if not h.empty else {}
     row.update(_try(_vix, "Step 2 VIX", errors) or {})
 
@@ -246,8 +275,9 @@ def run_daily(fred_key: str = "", force: bool = False) -> dict:
     # Private keys (leading underscore) are for the summary writer only and
     # must not bloat the CSV history.
     _csv_row = {k: v for k, v in row.items() if not k.startswith("_")}
-    _append_csv(DAILY_CSV, _csv_row, key="et_date")
-    _write_summary(row, kind="daily")
+    if write:      # the weekly run reuses this capture but must not file a daily row for a non-session day
+        _append_csv(DAILY_CSV, _csv_row, key="et_date")
+        _write_summary(row, kind="daily")
     return row
 
 
@@ -275,7 +305,7 @@ def run_weekly(fred_key: str = "") -> dict:
     """Execute Checklist v4 Part 2. Includes everything daily captures, plus
     drift, correlation, and the institutional-flow layer."""
     errors: list[str] = []
-    row = run_daily(fred_key, force=True)
+    row = run_daily(fred_key, force=True, write=False)   # 2026-11-29: no phantom Sunday daily row
     if row.get("skipped"):
         row = {"et_date": mt.et_date().isoformat()}
     row["run_et"] = mt.fmt_et()
@@ -369,7 +399,8 @@ def _write_summary(row: dict, kind: str):
     now = mt.now_et()
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump({"et_date": d, "et_hour": now.hour,
-                  "run_et": mt.fmt_et(now)}, f)
+                  "run_et": mt.fmt_et(now),
+                  "generated_at": mt.now_utc().isoformat(timespec="seconds")}, f)
     print(f"[auto_log] wrote {meta_path}")
 
 
@@ -561,8 +592,69 @@ def build_summary(row: dict, kind: str = "daily") -> str:
     return "\n".join(L)
 
 
+def selftest() -> dict:
+    """Offline checks of the filing logic (2026-11-29): the weekly run files no daily row or report; a
+    late run files under its session (LOG_SESSION_DATE) with minutes counted from that session's close;
+    the VIX read drops a bar for a session not yet opened. Data steps are stubbed (no network)."""
+    import tempfile
+    from datetime import datetime as _dt
+    fails, cwd = [], os.getcwd()
+    saved = {k: os.environ.get(k) for k in ("LOG_SESSION_DATE",)}
+    g = globals()
+    orig_try, orig_now, orig_date = g["_try"], mt.now_et, mt.et_date
+    d = tempfile.mkdtemp()
+    try:
+        os.chdir(d)
+        g["_try"] = lambda fn, label, errors: None
+
+        def at(t):
+            mt.now_et = lambda *a, **k: t
+            mt.et_date = lambda *a, **k: t.date()
+        at(_dt(2026, 11, 29, 6, 5, tzinfo=mt.ET))                       # Sunday weekly
+        os.environ.pop("LOG_SESSION_DATE", None)
+        run_weekly("")
+        files = os.listdir("logs") + os.listdir("logs/summaries")
+        if os.path.exists(DAILY_CSV) or any(x.endswith("_daily.md") for x in files):
+            fails.append(f"the weekly run must not file a daily row or report: {sorted(files)}")
+        if not os.path.exists(WEEKLY_CSV):
+            fails.append("the weekly row is missing")
+        at(_dt(2026, 11, 24, 1, 13, tzinfo=mt.ET))                      # Tue 01:13, for Monday's session
+        os.environ["LOG_SESSION_DATE"] = "2026-11-23"
+        run_daily("")
+        import pandas as _pd
+        lg = _pd.read_csv(DAILY_CSV) if os.path.exists(DAILY_CSV) else _pd.DataFrame()
+        meta_p = os.path.join(SUMMARY_DIR, "2026-11-23_daily.meta.json")
+        meta = json.load(open(meta_p)) if os.path.exists(meta_p) else {}
+        if list(lg.get("et_date", [])) != ["2026-11-23"] or not meta.get("generated_at"):
+            fails.append(f"a late run must file under its session with generated_at: {list(lg.get('et_date', []))} {meta}")
+        elif not (540 <= float(lg["minutes_since_close"].iloc[-1]) <= 560):
+            fails.append(f"minutes_since_close must count from the session's close: {lg['minutes_since_close'].iloc[-1]}")
+        os.environ["LOG_SESSION_DATE"] = "2026-10-01"
+        if log_date() != mt.et_date():
+            fails.append("a stale LOG_SESSION_DATE must be ignored")
+        # VIX: a bar for a session not yet opened is dropped (23/5 trading from 2026-12-06)
+        got = {}
+        g["_try"] = lambda fn, label, errors: got.setdefault(label, fn()) if label == "Step 2 VIX" else None
+        mt.now_et, mt.et_date = orig_now, orig_date
+        os.environ.pop("LOG_SESSION_DATE", None)
+        mt.future_bar_probe(lambda: run_daily("", force=True, write=False))
+        if (got.get("Step 2 VIX") or {}).get("vix") != 12.0:
+            fails.append(f"VIX must be the last opened session's close (12.0): {got.get('Step 2 VIX')}")
+    finally:
+        g["_try"] = orig_try
+        mt.now_et, mt.et_date = orig_now, orig_date
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        os.chdir(cwd)
+    return {"ok": not fails, "failures": fails}
+
+
 if __name__ == "__main__":
     import sys
+    if "--selftest" in sys.argv:
+        _r = selftest()
+        print(json.dumps(_r, indent=2))
+        sys.exit(0 if _r["ok"] else 1)
     key = os.environ.get("FRED_API_KEY", "")
     mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
 
