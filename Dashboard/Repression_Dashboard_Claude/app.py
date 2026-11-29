@@ -151,12 +151,22 @@ def _resolve_fred_key() -> str:
     return os.environ.get("FRED_API_KEY", "").strip()
 
 
+def _clip_future(obj):
+    """N113 (2026-11-29): no daily bar for a session that has not opened (23/5 trading from 2026-12-06)."""
+    try:
+        import market_time as _mt
+        return _mt.clip_future_bars(obj)
+    except (ImportError, AttributeError):   # missing or pre-v1.2 market_time
+        return obj
+
+
 @st.cache_data(ttl=900)
 def _live_vix() -> float | None:
     """Current VIX. None on any failure — never a fabricated default."""
     try:
         import yfinance as yf
         h = yf.Ticker("^VIX").history(period="5d")
+        h = _clip_future(h)
         return round(float(h["Close"].iloc[-1]), 2) if not h.empty else None
     except Exception:
         return None
@@ -174,7 +184,7 @@ def _live_vix_rank() -> float | None:
     """
     try:
         import yfinance as yf
-        h = yf.Ticker("^VIX").history(period="1y")
+        h = _clip_future(yf.Ticker("^VIX").history(period="1y"))
         if h.empty or len(h) < 60:
             return None
         closes = h["Close"].dropna()

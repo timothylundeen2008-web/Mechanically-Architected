@@ -49,6 +49,11 @@ def fetch_yf_series(ticker: str, period: str = "5y") -> pd.Series:
             if hasattr(s.index, "tz") and s.index.tz is not None:
                 s.index = s.index.tz_localize(None)
             s = s.sort_index()
+            try:               # N113: no bar for a session that has not opened (23/5 trading)
+                import market_time as _mt
+                s = _mt.clip_future_bars(s)
+            except (ImportError, AttributeError):   # missing or pre-v1.2 market_time
+                pass
             if len(s) > 0:
                 print(f"[yfinance-A] {ticker} OK: {len(s)} rows, latest={s.iloc[-1]:.4f}")
                 return s
@@ -63,6 +68,11 @@ def fetch_yf_series(ticker: str, period: str = "5y") -> pd.Series:
             if hasattr(s.index, "tz") and s.index.tz is not None:
                 s.index = s.index.tz_localize(None)
             s = s.sort_index()
+            try:               # N113: no bar for a session that has not opened (23/5 trading)
+                import market_time as _mt
+                s = _mt.clip_future_bars(s)
+            except (ImportError, AttributeError):   # missing or pre-v1.2 market_time
+                pass
             if len(s) > 0:
                 print(f"[yfinance-B] {ticker} OK: {len(s)} rows, latest={s.iloc[-1]:.4f}")
                 return s
